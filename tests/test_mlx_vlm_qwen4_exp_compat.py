@@ -745,6 +745,74 @@ def test_qwen4_exp_sanitize_recenters_ones_centered_base_and_mtp(tmp_path, caplo
         configure_mtp_runtime(tmp_path, enabled=False)
 
 
+@pytest.mark.parametrize("mtp_enabled", [True, False])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "language_model.model.mtp.",
+        "model.language_model.mtp.",
+        "language_model.mtp.",
+        "model.mtp.",
+        "mtp.",
+    ],
+)
+def test_qwen4_exp_sanitize_binds_every_mtp_prefix(tmp_path, prefix, mtp_enabled):
+    """Every MTP key spelling maps to mtp.* with MTP on and is dropped with it
+    off; an unmatched spelling fails the strict load as unknown parameters."""
+    from mlx_vlm.models.qwen4_exp.language import configure_mtp_runtime
+    from mlx_vlm.models.qwen4_exp.qwen4_exp import Model
+
+    key = f"{prefix}fc_hidden.weight"
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {key: "model.safetensors"}}),
+        encoding="utf-8",
+    )
+    runtime = configure_mtp_runtime(tmp_path, enabled=mtp_enabled)
+    assert runtime.enabled == mtp_enabled
+    try:
+        model, _, weights, _ = _qwen4_rmsnorm_sanitize_fixture()
+        # Plain BF16, as the ukisai packs ship it: no scales or biases.
+        weights[key] = mx.ones((4, 8), dtype=mx.bfloat16)
+        result = Model.sanitize(model, dict(weights))
+    finally:
+        configure_mtp_runtime(tmp_path, enabled=False)
+
+    assert not any(".mtp." in key for key in result)
+    if mtp_enabled:
+        assert result["mtp.fc_hidden.weight"].dtype == mx.bfloat16
+    else:
+        assert not any(key.startswith("mtp.") for key in result)
+
+
+def test_qwen4_exp_mlx_lm_layout_recenters_mtp_norms(tmp_path):
+    """mlx-lm stores every Qwen4ExpRMSNorm weight as 1 + weight, MTP included;
+    its model.mtp.* norms must be recentered like the backbone's."""
+    from mlx_vlm.models.qwen4_exp.language import configure_mtp_runtime
+    from mlx_vlm.models.qwen4_exp.qwen4_exp import Model
+
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"model.mtp.fc_hidden.weight": "model.safetensors"}}),
+        encoding="utf-8",
+    )
+    configure_mtp_runtime(tmp_path, enabled=True)
+    try:
+        model, _, _, _ = _qwen4_rmsnorm_sanitize_fixture(include_mtp=True)
+        model._renamed_module_paths = set()
+        gamma = mx.array([0.75, 1.0, 1.25, 1.5], dtype=mx.bfloat16)
+        weights = {
+            "model.layers.0.linear_attn.norm.weight": mx.ones((4,), mx.bfloat16),
+            "model.mtp.pre_fc_norm_embedding.weight": gamma,
+        }
+        result = Model.sanitize(model, weights)
+    finally:
+        configure_mtp_runtime(tmp_path, enabled=False)
+
+    assert not any(".mtp." in key for key in result)
+    assert mx.array_equal(
+        result["mtp.pre_fc_norm_embedding.weight"], gamma - 1.0
+    ).item()
+
+
 def test_qwen4_exp_sanitize_leaves_ambiguous_rmsnorms_unchanged(caplog):
     from mlx_vlm.models.qwen4_exp.qwen4_exp import Model
 
